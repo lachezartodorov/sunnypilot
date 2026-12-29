@@ -7,7 +7,7 @@ Base: sunnypilot `release-tizi`
 
 ## Rebase to sunnypilot 2026.003.000 (2026-12-29)
 
-Branch `vw-up-a1-2026.003` carries the lateral-only port from `vw-up-a1-lateral-tizi` on top of `release-tizi` 2026.003.000
+Branch `eup` carries the lateral-only port from `vw-up-a1-lateral-tizi` on top of `release-tizi` 2026.003.000
 (openpilot 1.0). It is bench tested only: it has not been installed on the A1 or driven. The rest of this document describes
 the August branches.
 
