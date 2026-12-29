@@ -113,7 +113,7 @@ class PrimeState:
     except Exception:
       cloudlog.exception("Failed to get pairing token")
       token = ""
-    return f"https://connect.comma.ai/?pair={token}"
+    return f"https://stable.konik.ai/?pair={token}"
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:
