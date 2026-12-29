@@ -411,6 +411,7 @@ typedef struct {
 
   bool volkswagen_longitudinal;
   bool volkswagen_meb_alt_crc;
+  bool volkswagen_pq_up;
 
   // sunnypilot
   uint16_t current_safety_param_sp;

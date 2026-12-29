@@ -24,6 +24,7 @@ static const uint16_t FLAG_VOLKSWAGEN_LONG_CONTROL = 1;
 
 static void volkswagen_common_init(void) {
   safety_setup.volkswagen_longitudinal = false;
+  safety_setup.volkswagen_pq_up = false;
   return;
 }
 

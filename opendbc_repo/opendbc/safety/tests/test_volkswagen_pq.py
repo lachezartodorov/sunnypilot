@@ -22,6 +22,7 @@ class TestVolkswagenPqSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeri
 
   DRIVER_TORQUE_ALLOWANCE = 80
   DRIVER_TORQUE_FACTOR = 3
+  HCA_ACTIVE_STATUS = 7
 
   # Ego speed (Bremse_1)
   def _speed_msg(self, speed):
@@ -48,8 +49,9 @@ class TestVolkswagenPqSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeri
     return self.packer.make_can_msg_safety("Lenkhilfe_3", 0, values)
 
   # openpilot steering output torque
-  def _torque_cmd_msg(self, torque, steer_req=1, hca_status=7):
-    values = {"LM_Offset": abs(torque), "LM_OffSign": torque < 0, "HCA_Status": hca_status if steer_req else 3}
+  def _torque_cmd_msg(self, torque, steer_req=1, hca_status=None):
+    active_status = self.HCA_ACTIVE_STATUS if hca_status is None else hca_status
+    values = {"LM_Offset": abs(torque), "LM_OffSign": torque < 0, "HCA_Status": active_status if steer_req else 3}
     return self.packer.make_can_msg_safety("HCA_1", 0, values)
 
   # ACC engagement and brake light switch status
@@ -103,6 +105,58 @@ class TestVolkswagenPqStockSafety(TestVolkswagenPqSafetyBase):
       self._rx(self._pcm_status_msg(False))
       self._rx(self.packer.make_can_msg_safety("Motor_2", 0, {"MO2_Sta_GRA": state}))
       self.assertEqual(state in (1, 2), self.safety.get_controls_allowed())
+
+
+class TestVolkswagenPqUpSafety(TestVolkswagenPqSafetyBase):
+  SAFETY_MODEL = CarParams.SafetyModel.volkswagenPq
+  SAFETY_PARAM = VolkswagenSafetyFlags.PQ_UP
+
+  TX_MSGS = [[MSG_HCA_1, 0]]
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_1]}
+  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_1,)}
+  HCA_ACTIVE_STATUS = 5
+
+  # MADS follows the cruise main switch
+  def _acc_state_msg(self, enabled):
+    return self._motor_5_msg(main_switch=enabled)
+
+  def _torque_cmd_msg(self, torque, steer_req=1, hca_status=None):
+    # Match the car controller: READY (3) at zero torque, ACTIVE (5) while steering
+    if hca_status is None and torque == 0:
+      hca_status = 3
+    return super()._torque_cmd_msg(torque, steer_req, hca_status)
+
+  def test_cancel_button(self):
+    # No GRA_Neu on the e-Up: cancelling drops the stock cruise state in Motor_2 instead
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_stock_hca_status(self):
+    for hca_status in range(16):
+      self.safety.set_controls_allowed(1)
+      self._set_prev_torque(0)
+      self.assertEqual(hca_status == 5, self._tx(self._torque_cmd_msg(self.MAX_RATE_UP, hca_status=hca_status)), f"{hca_status=}")
+      self._set_prev_torque(0)
+      self.assertEqual(hca_status in (3, 5), self._tx(self._torque_cmd_msg(0, hca_status=hca_status)), f"{hca_status=}")
+
+  def test_main_switch_updates_mads_state(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._motor_5_msg(main_switch=True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._motor_5_msg(main_switch=False))
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_no_longitudinal(self):
+    # the longitudinal flag must not open up any longitudinal messages
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, VolkswagenSafetyFlags.PQ_UP | VolkswagenSafetyFlags.LONG_CONTROL)
+    self.safety.set_controls_allowed(1)
+    self.assertFalse(self._tx(self._accel_msg(0)))
+    self.assertFalse(self._tx(self._button_msg(cancel=True)))
 
 
 class TestVolkswagenPqLongSafety(TestVolkswagenPqSafetyBase, common.LongitudinalAccelSafetyTest):

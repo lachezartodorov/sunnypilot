@@ -63,6 +63,12 @@ static safety_config volkswagen_pq_init(uint16_t param) {
     {MSG_ACC_GRA_ANZEIGE, 0, 8, .check_relay = true},
   };
 
+  // The e-Up camera sends a 5-byte LDW_Status, unlike the 8-byte generic PQ
+  // definition. Preserve and forward that stock message; replace only HCA_1.
+  static const CanMsg VOLKSWAGEN_PQ_UP_TX_MSGS[] = {
+    {MSG_HCA_1, 0, 5, .check_relay = true},
+  };
+
   static const RxCheck volkswagen_pq_rx_checks[] = {
     {.msg = {{MSG_LENKHILFE_3, 0, 6, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MSG_BREMSE_1, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
@@ -72,15 +78,36 @@ static safety_config volkswagen_pq_init(uint16_t param) {
     {.msg = {{MSG_GRA_NEU, 0, 4, 30U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  // GRA_Neu is absent on the e-Up. Motor_2 remains checked and is the stock
+  // cruise engagement source used by pcm_cruise_check().
+  static const RxCheck volkswagen_pq_up_rx_checks[] = {
+    {.msg = {{MSG_LENKHILFE_3, 0, 6, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MSG_BREMSE_1, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MSG_MOTOR_2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MSG_MOTOR_3, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MSG_MOTOR_5, 0, 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
+  const uint16_t FLAG_VOLKSWAGEN_PQ_UP = 4;
+
   volkswagen_common_init();
+
+  safety_setup.volkswagen_pq_up = GET_FLAG(param, FLAG_VOLKSWAGEN_PQ_UP);
 
 #ifdef ALLOW_DEBUG
   safety_setup.volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL);
-#else
-  SAFETY_UNUSED(param);
 #endif
-  return safety_setup.volkswagen_longitudinal ? BUILD_SAFETY_CFG(volkswagen_pq_rx_checks, VOLKSWAGEN_PQ_LONG_TX_MSGS) : \
-                                   BUILD_SAFETY_CFG(volkswagen_pq_rx_checks, VOLKSWAGEN_PQ_STOCK_TX_MSGS);
+
+  safety_config ret;
+  if (safety_setup.volkswagen_pq_up) {
+    // longitudinal control is not supported on the e-Up
+    safety_setup.volkswagen_longitudinal = false;
+    ret = BUILD_SAFETY_CFG(volkswagen_pq_up_rx_checks, VOLKSWAGEN_PQ_UP_TX_MSGS);
+  } else {
+    ret = safety_setup.volkswagen_longitudinal ? BUILD_SAFETY_CFG(volkswagen_pq_rx_checks, VOLKSWAGEN_PQ_LONG_TX_MSGS) : \
+                                                 BUILD_SAFETY_CFG(volkswagen_pq_rx_checks, VOLKSWAGEN_PQ_STOCK_TX_MSGS);
+  }
+  return ret;
 }
 
 static void volkswagen_pq_rx_hook(const CANPacket_t *msg) {
@@ -97,6 +124,13 @@ static void volkswagen_pq_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, MSG_LENKHILFE_3, 0U)) {
     int torque_driver_new = sign_magnitude(GET_BYTES_LE(msg, 2, 2) & 0x3FFU, GET_BIT(msg, 26U));
     update_sample(&safety.torque_driver, torque_driver_new);
+  }
+
+  // The e-Up exposes its cruise main switch on Motor_5. MADS uses this
+  // independently of Motor_2's active set-speed status for lateral control.
+  // Signal: Motor_5.MO5_GRA_Hauptsch
+  if (safety_setup.volkswagen_pq_up && msg_matches(msg, MSG_MOTOR_5, 0U)) {
+    safety.acc_main_on = GET_BIT(msg, 50U);
   }
 
   if (safety_setup.volkswagen_longitudinal) {
@@ -175,6 +209,13 @@ static bool volkswagen_pq_tx_hook(const CANPacket_t *msg) {
     bool steer_req = ((hca_status == 5U) || (hca_status == 7U));
 
     if (steer_torque_cmd_checks(desired_torque, steer_req, VOLKSWAGEN_PQ_STEERING_LIMITS)) {
+      tx = false;
+    }
+
+    // The stock e-Up EPS stream uses READY (3) with zero torque and ACTIVE (5)
+    // for steering. Block the generic PQ active state (7) and anything else.
+    // steer_torque_cmd_checks already rejects torque without steer_req.
+    if (safety_setup.volkswagen_pq_up && (hca_status != 3U) && (hca_status != 5U)) {
       tx = false;
     }
   }

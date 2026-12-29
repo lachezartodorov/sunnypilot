@@ -24,7 +24,12 @@ class CarInterface(CarInterfaceBase):
       if 0x3BA in fingerprint[0]:  # SWA_1
         ret.flags |= VolkswagenFlags.HAS_BSM.value
 
-      if 0x440 in fingerprint[0] or docs:  # Getriebe_1
+      if candidate == CAR.VOLKSWAGEN_UP_MK1:
+        # No Getriebe_1. CarState combines the Motor_5 interlock and reverse
+        # light to distinguish drivable D/B from non-drivable P/N and R.
+        ret.transmissionType = TransmissionType.direct
+        safety_configs[0].safetyParam |= VolkswagenSafetyFlags.PQ_UP.value
+      elif 0x440 in fingerprint[0] or docs:  # Getriebe_1
         ret.transmissionType = TransmissionType.automatic
       else:
         ret.transmissionType = TransmissionType.manual
@@ -34,7 +39,8 @@ class CarInterface(CarInterfaceBase):
       else:
         ret.networkLocation = NetworkLocation.fwdCamera
 
-      ret.dashcamOnly = is_release  # Release support needs HCA timeout fix, safety validation
+      # The e-Up uses its dedicated safety configuration. Other PQ cars retain release gating.
+      ret.dashcamOnly = is_release and candidate != CAR.VOLKSWAGEN_UP_MK1
 
     elif ret.flags & VolkswagenFlags.MLB:
       # Set global MLB parameters
@@ -123,8 +129,9 @@ class CarInterface(CarInterfaceBase):
       ret.openpilotLongitudinalControl = True
       ret.longitudinalActuatorDelay = 0.3
     else:
-      ret.alphaLongitudinalAvailable = ret.networkLocation == NetworkLocation.gateway or docs
-      if alpha_long:
+      # The e-Up ignores ACC_System requests, see docs/VW_EUP_A1_CHECKPOINT.md
+      ret.alphaLongitudinalAvailable = candidate != CAR.VOLKSWAGEN_UP_MK1 and (ret.networkLocation == NetworkLocation.gateway or docs)
+      if alpha_long and candidate != CAR.VOLKSWAGEN_UP_MK1:
         ret.openpilotLongitudinalControl = True
         safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LONG_CONTROL.value
         if ret.transmissionType == TransmissionType.manual:
@@ -150,6 +157,7 @@ class CarInterface(CarInterfaceBase):
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
 
-    ret.intelligentCruiseButtonManagementAvailable = not (stock_cp.flags & VolkswagenFlags.MEB)
+    # The e-Up has no GRA_Neu, so there are no cruise buttons to press
+    ret.intelligentCruiseButtonManagementAvailable = not (stock_cp.flags & VolkswagenFlags.MEB) and candidate != CAR.VOLKSWAGEN_UP_MK1
 
     return ret

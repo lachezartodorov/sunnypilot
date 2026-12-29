@@ -2,7 +2,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
+from opendbc.car.volkswagen.values import DBC, CAR, CanBus, NetworkLocation, TransmissionType, GearShifter, \
                                                       CarControllerParams, VolkswagenFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -46,6 +46,21 @@ class CarState(CarStateBase):
       self.button_states[button.event_type] = state
 
     return button_events
+
+  @staticmethod
+  def parse_up_gear(reverse_light: bool, selector_interlock: bool, signals_valid: bool) -> GearShifter:
+    # Fail closed during startup. A zero-initialized parser must never make a
+    # missing Motor_5/Gate_Komf_1 stream look like the D/B combination.
+    if not signals_valid:
+      return GearShifter.unknown
+    if reverse_light:
+      return GearShifter.reverse
+    if selector_interlock:
+      # P and N are not separately exposed on the bus available to the
+      # harness. Both must remain non-drivable for engagement gating.
+      return GearShifter.neutral
+    # The selector interlock is released in both D and regenerative B.
+    return GearShifter.drive
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     pt_cp = can_parsers[Bus.pt]
@@ -172,7 +187,13 @@ class CarState(CarStateBase):
     ret.parkingBrake = bool(pt_cp.vl["Kombi_1"]["Bremsinfo"])
 
     # Update gear and/or clutch position data.
-    if self.CP.transmissionType == TransmissionType.automatic:
+    if self.CP.carFingerprint == CAR.VOLKSWAGEN_UP_MK1:
+      reverse_light = bool(pt_cp.vl["Gate_Komf_1"]["GK1_Rueckfahr"])
+      selector_interlock = bool(pt_cp.vl["Motor_5"]["MO5_Interlock"])
+      gear_signals_valid = (pt_cp.ts_nanos["Gate_Komf_1"]["GK1_Rueckfahr"] != 0 and
+                            pt_cp.ts_nanos["Motor_5"]["MO5_Interlock"] != 0)
+      ret.gearShifter = self.parse_up_gear(reverse_light, selector_interlock, gear_signals_valid)
+    elif self.CP.transmissionType == TransmissionType.automatic:
       ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Getriebe_1"]["GE1_Wahl_Pos"], None))
     elif self.CP.transmissionType == TransmissionType.manual:
       reverse_light = bool(pt_cp.vl["Gate_Komf_1"]["GK1_Rueckfahr"])
@@ -211,18 +232,28 @@ class CarState(CarStateBase):
     ret.stockFcw = False
     ret.stockAeb = False
 
-    # Update ACC radar status.
-    self.acc_type = ext_cp.vl["ACC_System"]["ACS_Typ_ACC"]
-    ret.cruiseState.available = bool(pt_cp.vl["Motor_5"]["MO5_GRA_Hauptsch"])
-    ret.cruiseState.enabled = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] in (1, 2)
-    if self.CP.pcmCruise:
-      ret.accFaulted = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_StaACC"] in (6, 7)
+    if self.CP.carFingerprint == CAR.VOLKSWAGEN_UP_MK1:
+      # The e-Up has no ACC radar or GRA_Neu. Stock cruise state in Motor_2 is
+      # the active set-speed state; Motor_5 carries the main-switch state used
+      # to toggle MADS lateral control.
+      self.acc_type = 0
+      ret.cruiseState.enabled = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] in (1, 2)
+      ret.cruiseState.available = bool(pt_cp.vl["Motor_5"]["MO5_GRA_Hauptsch"])
+      ret.cruiseState.speed = pt_cp.vl["Motor_2"]["MO2_GRA_Soll"] * CV.KPH_TO_MS
+      ret.accFaulted = False
     else:
-      ret.accFaulted = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] == 3
+      # Update ACC radar status.
+      self.acc_type = ext_cp.vl["ACC_System"]["ACS_Typ_ACC"]
+      ret.cruiseState.available = bool(pt_cp.vl["Motor_5"]["MO5_GRA_Hauptsch"])
+      ret.cruiseState.enabled = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] in (1, 2)
+      if self.CP.pcmCruise:
+        ret.accFaulted = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_StaACC"] in (6, 7)
+      else:
+        ret.accFaulted = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] == 3
 
-    # Update ACC setpoint. When the setpoint reads as 255, the driver has not
-    # yet established an ACC setpoint, so treat it as zero.
-    ret.cruiseState.speed = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_V_Wunsch"] * CV.KPH_TO_MS
+      # Update ACC setpoint. When the setpoint reads as 255, the driver has not
+      # yet established an ACC setpoint, so treat it as zero.
+      ret.cruiseState.speed = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_V_Wunsch"] * CV.KPH_TO_MS
     if ret.cruiseState.speed > 70:  # 255 kph in m/s == no current setpoint
       ret.cruiseState.speed = 0
 
@@ -230,7 +261,7 @@ class CarState(CarStateBase):
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(300, pt_cp.vl["Gate_Komf_1"]["GK1_Blinker_li"],
                                                                             pt_cp.vl["Gate_Komf_1"]["GK1_Blinker_re"])
     ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)
-    self.gra_stock_values = pt_cp.vl["GRA_Neu"]
+    self.gra_stock_values = {} if self.CP.carFingerprint == CAR.VOLKSWAGEN_UP_MK1 else pt_cp.vl["GRA_Neu"]
 
     # Additional safety checks performed in CarInterface.
     ret.espDisabled = bool(pt_cp.vl["Bremse_1"]["BR1_ESPASR_passive"])
@@ -444,8 +475,18 @@ class CarState(CarStateBase):
 
   @staticmethod
   def get_can_parsers_pq(CP):
+    pt_messages = []
+    if CP.carFingerprint == CAR.VOLKSWAGEN_UP_MK1:
+      # These frequencies were measured from the stock 2021 e-Up route. In
+      # addition to parser-level CAN validity, explicit registration prevents
+      # zero-initialized gear/cruise values from being trusted at startup.
+      pt_messages += [
+        ("Motor_2", 50),
+        ("Motor_5", 50),
+        ("Gate_Komf_1", 10),
+      ]
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).cam),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).alt),
     }
